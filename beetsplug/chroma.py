@@ -262,12 +262,17 @@ class AcoustidPlugin(MetadataSourcePlugin):
         if self.mb is None:
             return []
 
-        recording_ids, _ = _matches[item.path]
+        recording_ids, release_ids = _matches[item.path]
         tracks = []
         for recording_id in prefix(recording_ids, MAX_RECORDINGS):
             track = self.mb.track_for_id(recording_id)
             if track:
                 tracks.append(track)
+                # We might get a different recording in case the requested
+                # recording was merged into another recording.
+                if not track.track_id in recording_ids:
+                    recording_ids.append(track.track_id)
+        _matches[item.path] = recording_ids, release_ids
         self._log.debug("acoustid item candidates: {}", len(tracks))
         return tracks
 
