@@ -24,7 +24,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator, Sequence
 
     from beets.autotag import AlbumInfo, TrackInfo
-    from beets.importer import ImportSession, ImportTask
+    from beets.importer import ImportSession, ImportTask, SingletonImportTask
     from beets.library import Item, Library
     from beets.logging import BeetsLogger as Logger
     from beetsplug.musicbrainz import MusicBrainzPlugin
@@ -202,7 +202,10 @@ class AcoustidPlugin(MetadataSourcePlugin):
 
         if self.config["auto"]:
             self.register_listener("import_task_start", self.fingerprint_task)
-        self.register_listener("import_task_apply", apply_acoustid_metadata)
+            self.register_listener(
+                "import_task_before_choice", self.display_acoustid_id
+            )
+            self.register_listener("import_task_apply", apply_acoustid_metadata)
 
     @cached_property
     def mb(self) -> MusicBrainzPlugin | None:
@@ -229,6 +232,20 @@ class AcoustidPlugin(MetadataSourcePlugin):
         self, task: ImportTask, session: ImportSession
     ) -> None:
         return fingerprint_task(self._log, task, session)
+
+    def display_acoustid_id(
+        self, task: ImportTask, session: ImportSession
+    ):
+        if type(task) is SingletonImportTask:
+            if task.item.path in _acoustids:
+                ui.print_(f"Acoustid ID: {_acoustids[task.item.path]}")
+            else:
+                ui.print_(
+                    ui.colorize(
+                        "text_warning",
+                        "Fingerprint is not associated with an acoustid id.",
+                    )
+                )
 
     def track_distance(self, item: Item, info: TrackInfo) -> Distance:
         dist = Distance()
