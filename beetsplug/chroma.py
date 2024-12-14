@@ -118,7 +118,7 @@ def acoustid_match(log: Logger, path: bytes) -> None:
     _fingerprints[path] = fp
     try:
         res = acoustid.lookup(
-            API_KEY, fp, duration, meta="recordings releases", timeout=10
+            API_KEY, fp, duration, meta="recordings releases sources", timeout=10
         )
     except acoustid.AcoustidError as exc:
         log.debug(
@@ -145,7 +145,9 @@ def acoustid_match(log: Logger, path: bytes) -> None:
         return
     recording_ids = []
     releases = []
-    for recording in result["recordings"]:
+
+    sorted_recordings = sorted(result["recordings"], key= lambda rec: rec["sources"], reverse=True)
+    for recording in sorted_recordings:
         recording_ids.append(recording["id"])
         if "releases" in recording:
             releases.extend(recording["releases"])
