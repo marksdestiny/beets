@@ -249,12 +249,17 @@ class AcoustidPlugin(MetadataSourcePlugin):
 
     def track_distance(self, item: Item, info: TrackInfo) -> Distance:
         dist = Distance()
-        if item.path not in _matches or not info.track_id:
-            # Match failed or no track ID.
+        if not info.track_id:
+            # No track ID.
             return dist
 
-        recording_ids, _ = _matches[item.path]
-        dist.add_expr("track_id", info.track_id not in recording_ids)
+        if item.path not in _matches:
+            # Match failed.
+            dist.add_expr("track_id", True)
+        else:
+            recording_ids, _ = _matches[item.path]
+            dist.add_expr("track_id", info.track_id not in recording_ids)
+
         return dist
 
     def candidates(
