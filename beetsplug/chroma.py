@@ -195,10 +195,11 @@ def _all_releases(items: Sequence[Item]) -> Iterator[str]:
 
 
 class AcoustidPlugin(MetadataSourcePlugin):
+    apikey: str = None
+
     def __init__(self) -> None:
         super().__init__()
         self.config.add({"auto": True})
-        config["acoustid"]["apikey"].redact = True
 
         if self.config["auto"]:
             self.register_listener("import_task_start", self.fingerprint_task)
@@ -206,6 +207,15 @@ class AcoustidPlugin(MetadataSourcePlugin):
                 "import_task_before_choice", self.display_acoustid_id
             )
             self.register_listener("import_task_apply", apply_acoustid_metadata)
+
+        config["acoustid"].add({"autosubmit": False})
+        config["acoustid"]["apikey"].redact = True
+        if config["acoustid"]["autosubmit"]:
+            try:
+                self.apikey = config["acoustid"]["apikey"].as_str()
+            except confuse.NotFoundError:
+                raise ui.UserError("no Acoustid user API key provided")
+            self.import_stages = [self.submit_if_needed]
 
     @cached_property
     def mb(self) -> MusicBrainzPlugin | None:
@@ -232,6 +242,23 @@ class AcoustidPlugin(MetadataSourcePlugin):
         self, task: ImportTask, session: ImportSession
     ) -> None:
         return fingerprint_task(self._log, task, session)
+
+    def submit_if_needed(
+            self, session: ImportSession, task: ImportTask
+        ):
+            items: list[Item] = task.imported_items()
+            items_to_submit: list[Item] = []
+            for item in items:
+                if item.mb_trackid == None:
+                    # Probably imported "as-is"
+                    continue
+    
+                recordings_ids, _ = _matches[item.path]
+                if (item.mb_trackid in recordings_ids):
+                    items_to_submit.append(item)
+                
+            if len(items_to_submit) > 0:
+                submit_items(self._log, self.apikey, items_to_submit)
 
     def display_acoustid_id(
         self, task: ImportTask, session: ImportSession
