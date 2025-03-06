@@ -116,6 +116,8 @@ def acoustid_match(log: Logger, path: bytes) -> None:
         return
     fp = fp.decode()
     _fingerprints[path] = fp
+    log.debug(f"chroma: fingerprinted {util.displayable_path(repr(path))}")
+    log.debug(f"chroma: duration {duration} fingerprint {fp}")
     try:
         res = acoustid.lookup(
             API_KEY, fp, duration, meta="recordings releases sources", timeout=10
@@ -127,7 +129,6 @@ def acoustid_match(log: Logger, path: bytes) -> None:
             exc,
         )
         return
-    log.debug("chroma: fingerprinted {}", util.displayable_path(repr(path)))
 
     # Ensure the response is usable and parse it.
     if res["status"] != "ok" or not res.get("results"):
