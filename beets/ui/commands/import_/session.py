@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections import Counter
 from itertools import chain
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, Callable, NamedTuple
 
 from beets import config, importer, logging, plugins, ui
 from beets.autotag import (
@@ -31,6 +31,18 @@ if TYPE_CHECKING:
 
 # Global logger.
 log = logging.getLogger("beets")
+
+
+class DuplicatePromptChoice(NamedTuple):
+    short: str
+    long: str
+    callback: (
+        Callable[
+            [ImportSession, ImportTask, list[AlbumOrItem]],
+            DuplicateAction | None,
+        ]
+        | None
+    )
 
 
 class TerminalImportSession(importer.ImportSession):
@@ -186,6 +198,72 @@ class TerminalImportSession(importer.ImportSession):
             for dup in items:
                 print(f"  {dup}")
 
+    def _get_duplicate_resolution_choices(
+        self, task: importer.ImportTask
+    ) -> list[DuplicatePromptChoice]:
+        """Get the list of prompt choices that should be presented to the
+        user during the import of a duplicate. This consists of both built-in
+        choices and ones provided by plugins.
+
+        The `before_choose_duplicate_resolution` event is sent to the plugins, with
+        session and task as its parameters. Plugins are responsible for
+        checking the right conditions and returning a list of `DuplicatePromptChoice`s,
+        which is flattened and checked for conflicts.
+
+        If two or more choices have the same short letter, a warning is
+        emitted and all but one choices are discarded, giving preference
+        to the default importer choices.
+
+        Returns a list of `DuplicatePromptChoice`s.
+        """
+
+        # Standard, built-in choices.
+        choices = [
+            DuplicatePromptChoice(a._value_, a.text, lambda s, t, d: a)
+            for a in DuplicateAction
+            if a is not DuplicateAction.ASK
+        ]
+        choices += [
+            DuplicatePromptChoice(
+                "b", "aBort", abort_duplicates_resolution_action
+            )
+        ]
+
+        # Send the before_choose_candidate event and flatten list.
+        extra_choices = list(
+            chain(
+                *plugins.send(
+                    "before_choose_duplicate_resolution",
+                    session=self,
+                    task=task,
+                )
+            )
+        )
+
+        all_choices = choices + extra_choices
+
+        # Check for conflicts.
+        short_letters = [c.short for c in all_choices]
+        if len(short_letters) != len(set(short_letters)):
+            # Duplicate short letter has been found.
+            duplicates = [
+                i for i, count in Counter(short_letters).items() if count > 1
+            ]
+            for short in duplicates:
+                # Keep the first of the choices, removing the rest.
+                dup_choices = [c for c in all_choices if c.short == short]
+                for c in dup_choices[1:]:
+                    log.warning(
+                        "Prompt choice '{0}' removed due to conflict "
+                        "with '{1}' (short letter: '{2}')",
+                        c.long,
+                        dup_choices[0].long,
+                        c.short,
+                    )
+                    extra_choices.remove(c)
+
+        return choices + extra_choices
+
     def _get_duplicate_action_from_user(
         self, task: importer.ImportTask, found_duplicates: list[AlbumOrItem]
     ) -> str:
@@ -199,22 +277,40 @@ class TerminalImportSession(importer.ImportSession):
             # In quiet mode, don't prompt -- just skip.
             log.info("Skipping.")
             return "s"
-        # Print some detail about the existing and new items so the
-        # user can make an informed decision.
-        for duplicate in found_duplicates:
-            self._report_item_summary(
-                "Old",
-                (
-                    list(duplicate.items())
-                    if isinstance(duplicate, Album)
-                    else [duplicate]
-                ),
-                is_album,
-            )
 
-        self._report_item_summary("New", task.imported_items(), is_album)
+        while True:
+            # Print some detail about the existing and new items so the
+            # user can make an informed decision.
+            for duplicate in found_duplicates:
+                self._report_item_summary(
+                    "Old",
+                    (
+                        list(duplicate.items())
+                        if isinstance(duplicate, Album)
+                        else [duplicate]
+                    ),
+                    is_album,
+                )
 
-        return ui.input_options(DuplicateAction.strict_options())
+            self._report_item_summary("New", task.imported_items(), is_album)
+
+            if config["import"]["duplicate_verbose_prompt"]:
+                for item in task.imported_items():
+                    print(f"  {item}")
+
+            choices = self._get_duplicate_resolution_choices(task)
+
+            # Build helper variables for the prompt choices.
+            choice_opts = tuple(c.long for c in choices)
+            choice_actions = {c.short: c for c in choices}
+
+            sel = ui.input_options(choice_opts)
+            choice = choice_actions[sel]
+
+            if choice in choices:
+                post_choice = choice.callback(self, task, found_duplicates)
+                if isinstance(post_choice, DuplicateAction):
+                    return post_choice
 
     def get_duplicate_action(
         self, task: importer.ImportTask, found_duplicates: list[AlbumOrItem]
@@ -360,6 +456,12 @@ def summarize_items(items: Sequence[Item], singleton: bool) -> str:
             summary_parts.append(sample_bits)
         summary_parts.append(human_seconds_short(total_duration))
         summary_parts.append(human_bytes(total_filesize))
+
+        genres = set()
+        for item in items:
+            genres.update(item.genres)
+        if genres:
+            summary_parts.append("; ".join(genres))
 
     return ", ".join(summary_parts)
 
@@ -557,5 +659,12 @@ def manual_id(session: ImportSession, task: ImportTask) -> Proposal:
 
 
 def abort_action(session: ImportSession, task: ImportTask) -> None:
+    """A prompt choice callback that aborts the importer."""
+    raise importer.ImportAbortError()
+
+
+def abort_duplicates_resolution_action(
+    session, task: ImportSession, duplicates
+):
     """A prompt choice callback that aborts the importer."""
     raise importer.ImportAbortError()
