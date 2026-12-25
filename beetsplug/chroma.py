@@ -10,6 +10,7 @@ from collections import defaultdict
 from functools import cached_property, partial
 from typing import TYPE_CHECKING, Any, Protocol
 
+import time
 import acoustid
 import confuse
 
@@ -24,7 +25,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator, Sequence
 
     from beets.autotag import AlbumInfo, TrackInfo
-    from beets.importer import ImportSession, ImportTask
+    from beets.importer import ImportSession, ImportTask, SingletonImportTask
     from beets.library import Item, Library
     from beets.logging import BeetsLogger as Logger
     from beetsplug.musicbrainz import MusicBrainzPlugin
@@ -116,21 +117,42 @@ def acoustid_match(log: Logger, path: bytes) -> None:
         return
     fp = fp.decode()
     _fingerprints[path] = fp
-    try:
-        res = acoustid.lookup(
-            API_KEY, fp, duration, meta="recordings releases", timeout=10
-        )
-    except acoustid.AcoustidError as exc:
-        log.debug(
-            "fingerprint matching {} failed: {}",
-            util.displayable_path(repr(path)),
-            exc,
-        )
-        return
-    log.debug("chroma: fingerprinted {}", util.displayable_path(repr(path)))
+    log.debug(f"chroma: fingerprinted {util.displayable_path(repr(path))}")
+    log.debug(f"chroma: duration {duration} fingerprint {fp}")
 
-    # Ensure the response is usable and parse it.
-    if res["status"] != "ok" or not res.get("results"):
+    retry_count = 5
+    while retry_count > 0:
+        try:
+            res = acoustid.lookup(
+                API_KEY, fp, duration, meta="recordings releases sources", timeout=10
+            )
+        except acoustid.AcoustidError as exc:
+            log.debug(
+                "fingerprint matching {} failed: {}",
+                util.displayable_path(repr(path)),
+                exc,
+            )
+            return
+
+        if res["status"] == "ok":
+            break
+
+        retry_count -= 1
+        time.sleep(1)
+
+    if res["status"] != "ok":
+        try:
+            code = res["error"]["code"]
+            message = res["error"]["message"]
+            log.warning(
+                "acoustid lookup error: {0} (code {1})",
+                message,
+                code,
+            )
+        except KeyError:
+            log.warning("acoustid lookup error: {0}", res)
+            return None
+    if not res.get("results"):
         log.debug("no match found")
         return
     result = res["results"][0]  # Best match.
@@ -145,7 +167,9 @@ def acoustid_match(log: Logger, path: bytes) -> None:
         return
     recording_ids = []
     releases = []
-    for recording in result["recordings"]:
+
+    sorted_recordings = sorted(result["recordings"], key= lambda rec: rec["sources"], reverse=True)
+    for recording in sorted_recordings:
         recording_ids.append(recording["id"])
         if "releases" in recording:
             releases.extend(recording["releases"])
@@ -193,14 +217,27 @@ def _all_releases(items: Sequence[Item]) -> Iterator[str]:
 
 
 class AcoustidPlugin(MetadataSourcePlugin):
+    apikey: str = None
+
     def __init__(self) -> None:
         super().__init__()
         self.config.add({"auto": True})
-        config["acoustid"]["apikey"].redact = True
 
         if self.config["auto"]:
             self.register_listener("import_task_start", self.fingerprint_task)
-        self.register_listener("import_task_apply", apply_acoustid_metadata)
+            self.register_listener(
+                "import_task_before_choice", self.display_acoustid_id
+            )
+            self.register_listener("import_task_apply", apply_acoustid_metadata)
+
+        config["acoustid"].add({"autosubmit": False})
+        config["acoustid"]["apikey"].redact = True
+        if config["acoustid"]["autosubmit"]:
+            try:
+                self.apikey = config["acoustid"]["apikey"].as_str()
+            except confuse.NotFoundError:
+                raise ui.UserError("no Acoustid user API key provided")
+            self.import_stages = [self.submit_if_needed]
 
     @cached_property
     def mb(self) -> MusicBrainzPlugin | None:
@@ -228,14 +265,50 @@ class AcoustidPlugin(MetadataSourcePlugin):
     ) -> None:
         return fingerprint_task(self._log, task, session)
 
+    def submit_if_needed(
+            self, session: ImportSession, task: ImportTask
+        ):
+            items: list[Item] = task.imported_items()
+            items_to_submit: list[Item] = []
+            for item in items:
+                if item.mb_trackid == None:
+                    # Probably imported "as-is"
+                    continue
+    
+                recordings_ids, _ = _matches[item.path]
+                if (item.mb_trackid in recordings_ids):
+                    items_to_submit.append(item)
+                
+            if len(items_to_submit) > 0:
+                submit_items(self._log, self.apikey, items_to_submit)
+
+    def display_acoustid_id(
+        self, task: ImportTask, session: ImportSession
+    ):
+        if type(task) is SingletonImportTask:
+            if task.item.path in _acoustids:
+                ui.print_(f"Acoustid ID: {_acoustids[task.item.path]}")
+            else:
+                ui.print_(
+                    ui.colorize(
+                        "text_warning",
+                        "Fingerprint is not associated with an acoustid id.",
+                    )
+                )
+
     def track_distance(self, item: Item, info: TrackInfo) -> Distance:
         dist = Distance()
-        if item.path not in _matches or not info.track_id:
-            # Match failed or no track ID.
+        if not info.track_id:
+            # No track ID.
             return dist
 
-        recording_ids, _ = _matches[item.path]
-        dist.add_expr("track_id", info.track_id not in recording_ids)
+        if item.path not in _matches:
+            # Match failed.
+            dist.add_expr("track_id", True)
+        else:
+            recording_ids, _ = _matches[item.path]
+            dist.add_expr("track_id", info.track_id not in recording_ids)
+
         return dist
 
     def candidates(
@@ -262,12 +335,17 @@ class AcoustidPlugin(MetadataSourcePlugin):
         if self.mb is None:
             return []
 
-        recording_ids, _ = _matches[item.path]
+        recording_ids, release_ids = _matches[item.path]
         tracks = []
         for recording_id in prefix(recording_ids, MAX_RECORDINGS):
             track = self.mb.track_for_id(recording_id)
             if track:
                 tracks.append(track)
+                # We might get a different recording in case the requested
+                # recording was merged into another recording.
+                if not track.track_id in recording_ids:
+                    recording_ids.append(track.track_id)
+        _matches[item.path] = recording_ids, release_ids
         self._log.debug("acoustid item candidates: {}", len(tracks))
         return tracks
 
