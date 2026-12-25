@@ -994,6 +994,9 @@ def _raw_main(args: list[str] | None) -> None:
     subcommands, lib = _setup()
     parser.add_subcommand(*subcommands)
 
+    if config["item_genre"]:
+        library.Album.item_keys.remove("genres")
+
     subcommand, suboptions, subargs = parser.parse_subcommand(subargs)
     subcommand.func(lib, suboptions, subargs)
 
