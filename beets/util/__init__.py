@@ -1346,3 +1346,19 @@ def parse_positive_int(
         raise UserError(f"{opt_str} argument must be a positive integer")
     assert option.dest is not None
     setattr(parser.values, option.dest, value)
+
+
+def _deduplicate(l: Iterable[T]):
+    """Remove duplicates from a sorted list."""
+    last = object()
+    for item in l:
+        if item == last:
+            continue
+        yield item
+        last = item
+
+
+def unique_list_of_non_hashable(l: Iterable[T]) -> list:
+    """Return a list with unique elements. This function is slower but also
+    support non-hashable elements."""
+    return list(_deduplicate(sorted(l)))
