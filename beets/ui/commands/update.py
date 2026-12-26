@@ -7,7 +7,12 @@ from typing import TYPE_CHECKING, Protocol
 
 from beets import library, logging, ui
 from beets.exceptions import UserError
-from beets.util import FilesystemError, syspath
+from beets.util import (
+    FilesystemError,
+    displayable_path,
+    syspath,
+    unique_list_of_non_hashable,
+)
 from beets.util.color import colorize
 
 if TYPE_CHECKING:
@@ -150,6 +155,23 @@ def update_items(
 
             if not (first_item := album.items().get()):
                 continue
+
+            # Detect if album-level field differ between tracks.
+            items = album.items()
+            diff_fields = []
+            for key in library.Album.item_keys:
+                values = unique_list_of_non_hashable(
+                    [item[key] for item in items if item[key] is not None]
+                )
+                if len(values) > 1:
+                    diff_fields.append(key)
+
+            if len(diff_fields) > 0:
+                log.warning(
+                    'Warning: The field(s) {} differ between tracks of album "{}".',
+                    str.join(", ", diff_fields),
+                    displayable_path(album.path),
+                )
 
             # Update album structure to reflect an item in it.
             for key in library.Album.item_keys:
